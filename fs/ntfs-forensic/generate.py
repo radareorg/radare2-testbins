@@ -224,6 +224,9 @@ with tempfile.TemporaryDirectory(prefix='ntfs-forensic-') as directory:
     (HERE / 'recovery.img.gz').write_bytes(gzip.compress(image, mtime=0))
     manifest = {'ids': ids, 'sector': sector, 'cluster': cluster, 'record_size': record_size,
                 'mft_runs': mft_runs, 'record_offsets': {str(number): record_location(number) for number in range(count)},
-                'deleted_runs': runs, 'sparse_runs': sparse_runs, 'deleted_size': len(contents['vanished.bin'])}
+                'deleted_runs': runs, 'sparse_runs': sparse_runs, 'deleted_size': len(contents['vanished.bin']),
+                'reused_cluster': first + 5}
     (HERE / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    set_bit(6, 0x80, first + 5, True)
+    (HERE / 'reuse.img.gz').write_bytes(gzip.compress(image, mtime=0))
     print(ids, len(gzip.compress(image, mtime=0)), 'compressed bytes')
