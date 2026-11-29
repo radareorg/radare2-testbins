@@ -34,3 +34,9 @@ in directory slack. Transaction 201 renames `report.txt` to `renamed.txt`.
 The current image has `/current` instead of `/archive`, inode 13's size is zero,
 and its nested directory data is erased, requiring journal evidence to reconstruct
 the old paths. Inode 13's journal-resident contents remain recoverable at 200.
+
+`python3 generate.py --versions` builds `ext4-versions.img.gz` with JBD2 checksum
+v3. Transactions 201, 202, and 203 model data-journaled writes of `version1\n`,
+`version2\n`, and `version3\n` to the same block of inode 12 (generation 2).
+The current `/live` holds `version3\n`. Transaction 200 models a previous file
+that used inode 12 (generation 1) and contains `old file\n`.

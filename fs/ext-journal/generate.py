@@ -32,7 +32,7 @@ def crc32be(data, crc=0xffffffff):
 def run(*args):
     return subprocess.run(args, check=True, capture_output=True, text=True).stdout
 
-def make(format_name, ext4=False, checksum=0, names=False):
+def make(format_name, ext4=False, checksum=0, names=False, versions=False):
     with tempfile.TemporaryDirectory() as directory:
         temp = Path(directory)
         path = temp / 'image'
@@ -42,24 +42,27 @@ def make(format_name, ext4=False, checksum=0, names=False):
             '-I', '256' if ext4 else '128', '-N', '64', '-O', 'none,' + features,
             '-J', 'size=1', '-m', '0', '-U', '12345678-1234-5678-1234-567812345678', str(path))
         live = temp / 'live'
-        live.write_bytes(b'Live journal file\n')
+        live.write_bytes(b'version3\n' if versions else b'Live journal file\n')
         victim = temp / 'victim'
         victim.write_bytes(b'Deleted through the journal\n')
         commands = temp / 'commands'
-        commands.write_text(f'write {live} /live\nwrite {victim} /victim\n' + (
+        commands.write_text(f'write {live} /live\n' + (
+            'sif /live generation 1\n' if versions else f'write {victim} /victim\n') + (
             f'mkdir /archive\nmkdir /archive/nested\nlink /victim /archive/nested/report.txt\nunlink /victim\n'
             f'link /archive/nested/report.txt /archive/second.txt\nsif <13> links_count 2\n'
             f'symlink /archive/symlink nested/report.txt\nwrite {live} /archive/gone\nrm /archive/gone\n' if names else ''))
         run('debugfs', '-w', '-f', str(commands), str(path))
         old = bytearray(path.read_bytes())
-        victim_block = int(run('debugfs', '-R', 'bmap <13> 0', str(path)).strip())
+        victim_block = None if versions else int(run('debugfs', '-R', 'bmap <13> 0', str(path)).strip())
         inode_size = struct.unpack_from('<H', old, 1024 + 88)[0]
         inode_table = struct.unpack_from('<I', old, 2048 + 8)[0]
         inode_offset = inode_table * BLOCK + 12 * inode_size
         inode_block = inode_offset // BLOCK
         directories = {}
         renamed = None
-        if names:
+        if versions:
+            run('debugfs', '-w', '-R', 'sif /live generation 2', str(path))
+        elif names:
             directories = {str(number): int(run('debugfs', '-R', f'bmap <{number}> 0', str(path)).strip()) for number in (2, 14, 15)}
             commands.write_text('link /archive/nested/report.txt /archive/nested/renamed.txt\nunlink /archive/nested/report.txt\n')
             run('debugfs', '-w', '-f', str(commands), str(path))
@@ -69,7 +72,8 @@ def make(format_name, ext4=False, checksum=0, names=False):
             run('debugfs', '-w', '-R', f'zap_block -p 0 {directories["15"]}', str(path))
         else:
             run('debugfs', '-w', '-R', 'rm /victim', str(path))
-        run('debugfs', '-w', '-R', 'sif <13> size 0', str(path))
+        if not versions:
+            run('debugfs', '-w', '-R', 'sif <13> size 0', str(path))
         image = bytearray(path.read_bytes())
         commands.write_text(''.join(f'bmap <8> {i}\n' for i in range(32)))
         mapping = [int(line) for line in run('debugfs', '-f', str(commands), str(path)).splitlines() if re.fullmatch(r'\d+', line)]
@@ -145,6 +149,43 @@ def make(format_name, ext4=False, checksum=0, names=False):
                 store(cursor, tail(end, commit=True))
             return step(cursor)
 
+        def snapshot(number, sequence, records):
+            descriptor = metadata(1, sequence)
+            offset = 12
+            cursor = step(number)
+            payloads = {}
+            items = list(records.items())
+            for index, (target, data) in enumerate(items):
+                flags = (2 if index else 0) | (8 if index + 1 == len(items) else 0)
+                csum = crc32c(uuid + struct.pack('>I', sequence) + data)
+                tag = struct.pack('>IIII', target, flags, 0, csum) if ext4 else struct.pack('>IHH', target, 0, flags)
+                if not index:
+                    tag += uuid
+                descriptor[offset:offset + len(tag)] = tag
+                offset += len(tag)
+                payloads[str(target)] = cursor
+                store(cursor, data)
+                cursor = step(cursor)
+            assert offset <= BLOCK - 4
+            store(number, tail(descriptor))
+            store(cursor, tail(metadata(2, sequence), commit=True))
+            return step(cursor), {'descriptor': number, 'payloads': payloads, 'commit': cursor}
+
+        if versions:
+            live_inode_block = (inode_table * BLOCK + 11 * inode_size) // BLOCK
+            live_data_block = int(run('debugfs', '-R', 'bmap <12> 0', str(path)).strip())
+            inode_start = live_inode_block * BLOCK
+            cursor = 1
+            for sequence, content in enumerate((b'old file\n', b'version1\n', b'version2\n', b'version3\n'), 200):
+                inode_image = old if sequence == 200 else base_image
+                records = {live_inode_block: inode_image[inode_start:inode_start + BLOCK],
+                           live_data_block: content.ljust(BLOCK, b'\0')}
+                cursor, _ = snapshot(cursor, sequence, records)
+            destination = HERE / (format_name + '.img.gz')
+            destination.write_bytes(gzip.compress(image, mtime=0))
+            print(destination.name, destination.stat().st_size, 'bytes')
+            return
+
         if names:
             records = {}
             for number in (2, 12, 13, 14, 15, 16, 17):
@@ -152,29 +193,6 @@ def make(format_name, ext4=False, checksum=0, names=False):
                 records[block] = old[block * BLOCK:(block + 1) * BLOCK]
             for block in (*directories.values(), victim_block):
                 records[block] = old[block * BLOCK:(block + 1) * BLOCK]
-
-            def snapshot(number, sequence, records):
-                descriptor = metadata(1, sequence)
-                offset = 12
-                cursor = step(number)
-                payloads = {}
-                items = list(records.items())
-                for index, (target, data) in enumerate(items):
-                    flags = (2 if index else 0) | (8 if index + 1 == len(items) else 0)
-                    csum = crc32c(uuid + struct.pack('>I', sequence) + data)
-                    tag = struct.pack('>IIII', target, flags, 0, csum) if ext4 else struct.pack('>IHH', target, 0, flags)
-                    if not index:
-                        tag += uuid
-                    descriptor[offset:offset + len(tag)] = tag
-                    offset += len(tag)
-                    payloads[str(target)] = cursor
-                    store(cursor, data)
-                    cursor = step(cursor)
-                assert offset <= BLOCK - 4
-                store(number, tail(descriptor))
-                store(cursor, tail(metadata(2, sequence), commit=True))
-                return step(cursor), {'descriptor': number, 'payloads': payloads, 'commit': cursor}
-
             cursor, first_snapshot = snapshot(1, 200, records)
             block = directories['15']
             cursor, second_snapshot = snapshot(cursor, 201, {block: renamed[block * BLOCK:(block + 1) * BLOCK]})
@@ -224,6 +242,9 @@ def make(format_name, ext4=False, checksum=0, names=False):
             MANIFEST['ext4-wrap-revoke'] = dict(MANIFEST[format_name])
 
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--versions']:
+        make('ext4-versions', ext4=True, checksum=3, versions=True)
+        sys.exit(0)
     if sys.argv[1:] == ['--names']:
         make('ext3-names', names=True)
         make('ext4-names', ext4=True, checksum=3, names=True)
