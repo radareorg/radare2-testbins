@@ -18,6 +18,19 @@ ntfs-3g's `mkntfs` and `ntfscp` tools.
 - MFT 68, `/unwritten.bin`: a 1024-byte nonresident file initialized only through
   byte 17. The rest of its physical data contains `X` and must read as zero.
 
+`detached.img.gz` is `recovery.img.gz` plus the records written by
+`python3 generate-detached.py`, which needs no NTFS tools:
+
+- MFT 40-42: deleted `/gone/deep/note.txt`. Each record has sequence 2 while its
+  children refer to sequence 1, as happens when Windows frees a record.
+- MFT 43: live `/reused`. The slot held `/earlier` and then `/projects`, whose old
+  records remain in free space. Deleted MFT 44-46 belonged to `/projects`.
+- MFT 47: live `/plan.txt`. Deleted MFT 48 refers to a directory that used the slot
+  before, and the only old record left there is from another generation.
+- Old records of MFT 50 (data over a sector trailer, plus a named stream), MFT 51
+  (its third cluster now belongs to `/unwritten.bin`) and MFT 52 (only in
+  `$LogFile`, with damaged fixups).
+
 The generator applies explicit metadata changes after creating the volume;
 it does not simulate Windows journal replay. `manifest.json` describes MFT
 locations and mapping pairs for corruption and reuse tests.
